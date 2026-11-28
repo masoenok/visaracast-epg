@@ -1,0 +1,90 @@
+# Lives in the archive repository as .github/workflows/collect.yml (source: IPTV repo,
+# tools/epg-archive/). Every four hours it folds the provider's EPG feed into one file per past
+# day and publishes them as assets of the release "archive" — see Collect.java.
+name: EPG-Archiv
+
+on:
+  schedule:
+    - cron: "23 */4 * * *"   # best effort on GitHub's side; a late run loses nothing (the feed reaches ~1 day back)
+  workflow_dispatch:
+
+permissions:
+  contents: write            # release assets + the monthly keep-alive commit
+
+concurrency:
+  group: collect
+  cancel-in-progress: false  # two runs must never merge and upload at the same time
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: archive
+      EPG_URL: ${{ secrets.EPG_URL }}   # the feed address stays a secret; it is never printed
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Feed-Adresse vorhanden?
+        if: ${{ env.EPG_URL == '' }}
+        run: echo "::notice::Das Secret EPG_URL ist noch nicht gesetzt (Settings → Secrets and variables → Actions). Bis dahin passiert hier nichts."
+
+      - uses: actions/setup-java@v4
+        if: ${{ env.EPG_URL != '' }}
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Vorhandenes Archiv holen
+        if: ${{ env.EPG_URL != '' }}
+        run: |
+          mkdir -p data
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "EPG-Archiv" \
+              --notes "Programmdaten der letzten 14 Tage für VisaraCast – wird automatisch aktualisiert."
+          fi
+          # Every archived day must be here before merging: a day that failed to download would
+          # be rebuilt from the feed alone and its older hours overwritten. So no "|| true".
+          expected=$(gh release view "$TAG" --json assets --jq '[.assets[].name | select(test("^([0-9]{4}-[0-9]{2}-[0-9]{2}\\.xml\\.gz|index\\.json)$"))] | length')
+          if [ "$expected" -gt 0 ]; then
+            gh release download "$TAG" --dir data --pattern '*.xml.gz' --pattern 'index.json'
+          fi
+          got=$(find data -maxdepth 1 -type f | wc -l)
+          if [ "$got" -ne "$expected" ]; then
+            echo "::error::Archiv unvollständig geladen ($got von $expected Dateien) – Abbruch, nichts wird überschrieben."
+            exit 1
+          fi
+
+      - name: Feed einarbeiten
+        if: ${{ env.EPG_URL != '' }}
+        env:
+          DATA_DIR: data
+          KEEP_DAYS: "14"
+        run: java Collect.java
+
+      - name: Geänderte Tage veröffentlichen
+        if: ${{ env.EPG_URL != '' }}
+        working-directory: data
+        run: |
+          if [ -s changed.txt ]; then
+            # index.json is the last line of changed.txt: it goes up after the day files it lists.
+            xargs -a changed.txt gh release upload "$TAG" --clobber
+          fi
+          while read -r f; do
+            [ -n "$f" ] && gh release delete-asset "$TAG" "$f" --yes || true
+          done < stale.txt
+
+      # GitHub switches scheduled workflows off in a public repository after 60 days without a
+      # commit. Release uploads do not count, so make a tiny commit once a month.
+      - name: Zeitplan aktiv halten
+        run: |
+          last=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - last )) -gt $(( 30 * 86400 )) ]; then
+            date -u +%F > .keepalive
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .keepalive
+            git commit -m "keepalive"
+            git push
+          fi
